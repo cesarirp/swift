@@ -260,7 +260,7 @@ $BuildArchName = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 
 $VSArchNames = @{ AMD64 = "amd64"; ARM64 = "arm64" }
 $WindowsSDKArchNames = @{ AMD64 = "x64"; ARM64 = "arm64"; X64 = "x64"; X86 = "x86" }
 
-# The functions below read the parameters of Get-Dependencies, which calls them.
+# The functions below read the options that Get-Dependencies sets.
 
 function Get-AndroidNDK {
   $NDK = $KnownNDKs[$AndroidNDKVersion]
@@ -301,28 +301,29 @@ function Copy-Directory($Src, $Dst) {
   Copy-Item -Force -Recurse -Path $Src -Destination $Dst
 }
 
+# Runs $Executable with $Arguments, and throws if it fails.
 function Invoke-Program() {
   [CmdletBinding(PositionalBinding = $false)]
   param
   (
     [Parameter(Position = 0, Mandatory = $true)]
     [string] $Executable,
-    [switch] $OutNull,
-    [Parameter(Position = 1, ValueFromRemainingArguments)]
-    [string[]] $ExecutableArgs
+    [Parameter(Position = 1)]
+    [string[]] $Arguments = @(),
+    [switch] $OutNull
   )
 
   if ($OutNull) {
-    & $Executable @ExecutableArgs | Out-Null
+    & $Executable @Arguments | Out-Null
   } else {
-    & $Executable @ExecutableArgs | Out-Host
+    & $Executable @Arguments | Out-Host
   }
 
   if ($LastExitCode -ne 0) {
     $ErrorMessage = "Error: $([IO.Path]::GetFileName($Executable)) exited with code $($LastExitCode).`n"
 
     $ErrorMessage += "Invocation:`n"
-    $ErrorMessage += "  $Executable $ExecutableArgs`n"
+    $ErrorMessage += "  $Executable $Arguments`n"
 
     $ErrorMessage += "Call stack:`n"
     foreach ($Frame in @(Get-PSCallStack)) {
@@ -516,16 +517,16 @@ function Extract-Toolchain {
   $DriveMapped = $false
   try {
     Invoke-WithDotNetRuntime {
-      Invoke-Program (Get-DotNet) "$ArtifactCache\$($WiX.Path)\wix.dll" -- burn extract -acceptEula $WiX.EulaIdentifier $source -out $BundleRoot -outba $BundleRoot
+      Invoke-Program (Get-DotNet) @("$ArtifactCache\$($WiX.Path)\wix.dll", "burn", "extract", "-acceptEula", $WiX.EulaIdentifier, $source, "-out", $BundleRoot, "-outba", $BundleRoot)
     }
 
-    Invoke-Program -OutNull subst.exe X: "$InstallRoot"
+    Invoke-Program subst.exe @("X:", $InstallRoot) -OutNull
     $DriveMapped = $true
     Get-ChildItem $BundleRoot -Filter "*.msi" -Recurse | ForEach-Object {
       $LogFile = [System.IO.Path]::ChangeExtension($_.Name, "log")
       # Administrative installs do not run rtl.msi's SetDirectory actions.
       $TargetDirectory = if ($_.Name -eq "rtl.msi") { $RuntimeTarget } else { "X:\" }
-      Invoke-Program -OutNull msiexec.exe /lvx! $TemporaryRoot\$LogFile /qn /a $_.FullName ALLUSERS=0 TARGETDIR=$TargetDirectory
+      Invoke-Program msiexec.exe @("/lvx!", "$TemporaryRoot\$LogFile", "/qn", "/a", $_.FullName, "ALLUSERS=0", "TARGETDIR=$TargetDirectory") -OutNull
     }
 
     subst.exe /d X: | Out-Null
@@ -557,9 +558,9 @@ function Install-Python([string] $ArchName, [bool] $EmbeddedPython = $false) {
 
 function Install-PIPIfNeeded {
   try {
-    Invoke-Program -OutNull "$(Get-PythonExecutable)" -m pip
+    Invoke-Program (Get-PythonExecutable) @("-m", "pip") -OutNull
   } catch {
-    Invoke-Program -OutNull "$(Get-PythonExecutable)" '-I' -m ensurepip -U --default-pip
+    Invoke-Program (Get-PythonExecutable) @("-I", "-m", "ensurepip", "-U", "--default-pip") -OutNull
   } finally {
     Write-Success "pip"
   }
@@ -570,7 +571,7 @@ function Test-PythonModuleInstalled([string] $ModuleName) {
   # pinned get repaired.
   $Modules = @($ModuleName) + $PythonModules[$ModuleName].Dependencies
   try {
-    Invoke-Program -OutNull "$(Get-PythonExecutable)" -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in sys.argv[1:]) else 1)" @Modules
+    Invoke-Program (Get-PythonExecutable) (@("-c", "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in sys.argv[1:]) else 1)") + $Modules) -OutNull
     return $true
   } catch {
     return $false
@@ -594,7 +595,7 @@ function Install-PythonModule([string] $ModuleName) {
 
   # Dependencies are pinned above; --require-hashes rejects anything else
   # pip would resolve on its own.
-  Invoke-Program -OutNull "$(Get-PythonExecutable)" '-I' -m pip install -r $TempRequirementsTxt --require-hashes --disable-pip-version-check
+  Invoke-Program (Get-PythonExecutable) @("-I", "-m", "pip", "install", "-r", $TempRequirementsTxt, "--require-hashes", "--disable-pip-version-check") -OutNull
 
   Write-Success "$ModuleName"
 }
@@ -624,7 +625,6 @@ Windows SDK. Then returns their paths.
 .PARAMETER ArtifactCache
 The path to a directory containing downloaded build artifacts that can be
 shared by multiple build trees.
-Default: 'S:\ArtifactCache'
 
 .PARAMETER PinnedBuild
 The pinned bootstrap Swift toolchain used to build the Swift components with.
@@ -670,14 +670,15 @@ The architectures of the Windows SDK to download from nuget.
 Default: @("X64","X86","Arm64")
 
 .PARAMETER Test
-The tests that will run, which need more dependencies for lldb.
+The tests that will run, or "*" for all of them. Testing swift and lldb needs
+more dependencies.
 
 .OUTPUTS
 An ordered dictionary of where the dependencies are, for example
 $Dependencies.CMake.Path or $Dependencies.PinnedToolchain.ToolsDir.
 
 .EXAMPLE
-PS> Import-Module .\utils\windows-build\Dependencies.psm1
+PS> using module .\utils\windows-build\Dependencies.psm1
 PS> $Dependencies = Get-Dependencies -ArtifactCache S:\ArtifactCache -Test swift
 PS> & $Dependencies.CMake.Path --version
 #>
@@ -685,7 +686,8 @@ function Get-Dependencies {
   [CmdletBinding(PositionalBinding = $false)]
   param
   (
-    [System.IO.FileInfo] $ArtifactCache = "S:\ArtifactCache",
+    [Parameter(Mandatory = $true)]
+    [string] $ArtifactCache,
 
     # (Pinned) Bootstrap Toolchain
     [string] $PinnedBuild = "",
@@ -724,10 +726,12 @@ function Get-Dependencies {
     throw "If any of PinnedBuild, PinnedSHA256, or PinnedVersion is set, all three must be set."
   }
 
+  # Of all the tests, only these need more dependencies.
   if ($Test -contains "*") {
-    # Explicitly don't include llbuild yet since tests are known to fail on Windows
-    $Test = @("lld", "lldb", "lldb-swift", "swift", "dispatch", "foundation", "xctest", "swift-format", "sourcekit-lsp")
+    $Test = @("swift", "lldb")
   }
+
+  $ArtifactCache = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($ArtifactCache)
 
   if (-not $PinnedBuild) {
     if (-not $DefaultPinned.ContainsKey($BuildArchName)) {
@@ -737,6 +741,21 @@ function Get-Dependencies {
     $PinnedSHA256 = $DefaultPinned[$BuildArchName].PinnedSHA256
     $PinnedVersion = $DefaultPinned[$BuildArchName].PinnedVersion
   }
+
+  # The functions above read these.
+  $script:ArtifactCache = $ArtifactCache
+  $script:PinnedVersion = $PinnedVersion
+  $script:SyftVersion = $SyftVersion
+  $script:CMakeVersion = $CMakeVersion
+  $script:NinjaVersion = $NinjaVersion
+  $script:DownloadRetryCount = $DownloadRetryCount
+  $script:ArtifactLockTimeoutSeconds = $ArtifactLockTimeoutSeconds
+  $script:PythonVersion = $PythonVersion
+  $script:HostArchName = $HostArchName
+  $script:AndroidNDKVersion = $AndroidNDKVersion
+  $script:WinSDKVersion = $WinSDKVersion
+  $script:Test = $Test
+  $script:WebClient = New-Object Net.WebClient
 
   $PinnedToolchain = [IO.Path]::GetFileNameWithoutExtension($PinnedBuild)
   # Use a shorter name in paths to avoid going over the path length limit.
@@ -748,8 +767,6 @@ function Get-Dependencies {
   $Stopwatch = [Diagnostics.Stopwatch]::StartNew()
   Write-Host "[$([DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss"))] Get-Dependencies ..." -ForegroundColor Cyan
   $ProgressPreference = "SilentlyContinue"
-
-  $WebClient = New-Object Net.WebClient
 
   if ($IncludeSBoM) {
     $syft = Get-Syft
@@ -829,12 +846,12 @@ function Get-Dependencies {
     Write-Host "Windows SDK $WinSDKVersion not found. Downloading from nuget.org ..."
     $CustomWinSDKRoot = "$NugetRoot\Microsoft.Windows.SDK.CPP.$WinSDKVersion\c"
     Invoke-WithArtifactLock "WindowsSDK-$WinSDKVersion" {
-      Invoke-Program nuget install Microsoft.Windows.SDK.CPP -Version $WinSDKVersion -OutputDirectory $NugetRoot
+      Invoke-Program nuget @("install", "Microsoft.Windows.SDK.CPP", "-Version", $WinSDKVersion, "-OutputDirectory", $NugetRoot)
 
       # Install each required architecture package and move files under the base /lib directory.
       $ArchNames = @($WindowsSDKArchitectures + $HostArchName | ForEach-Object { $WindowsSDKArchNames[$_] } | Sort-Object -Unique)
       foreach ($ArchName in $ArchNames) {
-        Invoke-Program nuget install Microsoft.Windows.SDK.CPP.$ArchName -Version $WinSDKVersion -OutputDirectory $NugetRoot
+        Invoke-Program nuget @("install", "Microsoft.Windows.SDK.CPP.$ArchName", "-Version", $WinSDKVersion, "-OutputDirectory", $NugetRoot)
         Copy-Directory "$NugetRoot\Microsoft.Windows.SDK.CPP.$ArchName.$WinSDKVersion\c\*" "$CustomWinSDKRoot\lib\$WinSDKVersion"
       }
     }
